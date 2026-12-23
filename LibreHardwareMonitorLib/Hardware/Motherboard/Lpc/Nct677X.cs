@@ -1,4 +1,4 @@
-// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+﻿// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
 // Copyright (C) LibreHardwareMonitor and Contributors.
 // Partial Copyright (C) Michael Möller <mmoeller@openhardwaremonitor.org> and Contributors.
@@ -11,25 +11,17 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
+using LibreHardwareMonitor.KernelDriver;
 
 namespace LibreHardwareMonitor.Hardware.Motherboard.Lpc;
 
 internal class Nct677X : ISuperIO
 {
     // ReSharper disable InconsistentNaming
-    private const ushort ADDRESS_REGISTER_OFFSET = 0x05;
-    private const byte BANK_SELECT_REGISTER = 0x4E;
-    private const uint DATA_REGISTER_OFFSET = 0x06;
-
-    // NCT668X EC space
-    private const uint EC_SPACE_PAGE_REGISTER_OFFSET = 0x04;
-    private const uint EC_SPACE_INDEX_REGISTER_OFFSET = 0x05;
-    private const uint EC_SPACE_DATA_REGISTER_OFFSET = 0x06;
-    private const byte EC_SPACE_PAGE_SELECT = 0xFF;
-
     private const ushort NUVOTON_VENDOR_ID = 0x5CA3;
 
     // NCT6687DR EC engine status register and flags (based on Linux nct6687d driver)
@@ -40,10 +32,15 @@ internal class Nct677X : ISuperIO
     private const byte NCT6687DR_FAN_CFG_CHECK_DONE = 1 << 5;
     private const byte NCT6687DR_FAN_CFG_REQ = 0x80;
     private const byte NCT6687DR_FAN_CFG_DONE = 0x40;
+    private const byte NCT6687DR_FAN_CFG_REQ_UPDATE_MASK = 0x7F;
+    private const byte NCT6687DR_FAN_CFG_DONE_UPDATE_MASK = 0xBF;
+    private const byte NCT668X_FAN_CFG_REQUEST = 0x80;
+    private const byte NCT668X_FAN_CFG_COMPLETE = 0x40;
     // ReSharper restore InconsistentNaming
 
     // Chip identity
     private readonly LpcPort _lpcPort;
+    private readonly ISuperIoRegister _register;
     private readonly ushort _port;
     private readonly byte _revision;
     private readonly bool _isNuvotonVendor;
@@ -66,6 +63,7 @@ internal class Nct677X : ISuperIO
     private readonly int _minFanCount;
     private readonly int _minFanRpm;
     private readonly TemperatureSourceData[] _temperaturesSource;
+    private readonly int[] _temperatureReadOrder;
     private readonly ushort _vBatMonitorControlRegister;
     private readonly ushort[] _voltageRegisters;
     private readonly ushort _voltageVBatRegister;
@@ -75,12 +73,13 @@ internal class Nct677X : ISuperIO
     private readonly byte[] _initialFanPwmCommand = new byte[7];
     private readonly bool[] _restoreDefaultFanControlRequired = new bool[7];
 
-    public Nct677X(LpcPort lpcPort, Chip chip, byte revision, ushort port)
+    public Nct677X(LpcPort lpcPort, Chip chip, byte revision, ushort port, ISuperIoRegister register)
     {
         Chip = chip;
         _revision = revision;
         _port = port;
         _lpcPort = lpcPort;
+        _register = register;
 
         if (chip == Chip.NCT610XD)
         {
@@ -252,12 +251,46 @@ internal class Nct677X : ISuperIO
 
                 switch (chip)
                 {
+                    case Chip.NCT6701D:
+                        temperaturesSources.AddRange(new TemperatureSourceData[]
+                        {
+                            new(SourceNct67Xxd.PECI_0, 0x073, sourceRegister: 0x100),                                          //  0: PECI_0
+                            new(SourceNct67Xxd.CPUTIN, 0x491),                                                                 //  1: CPUTIN
+                            new(SourceNct67Xxd.SYSTIN, 0x490),                                                                 //  2: SYSTIN
+                            new(SourceNct67Xxd.AUXTIN0, 0x492),                                                                //  3: AUXTIN0
+                            new(SourceNct67Xxd.AUXTIN1, 0x493),                                                                //  4: AUXTIN1
+                            new(SourceNct67Xxd.AUXTIN2, 0x494),                                                                //  5: AUXTIN2
+                            new(SourceNct67Xxd.AUXTIN3, 0x495),                                                                //  6: AUXTIN3
+                            new(SourceNct67Xxd.AUXTIN4, 0x027, sourceRegister: 0x621),                                         //  7: AUXTIN4
+                            new(SourceNct67Xxd.PECI_1, 0x672, sourceRegister: 0xC27),                                          //  8: PECI_1
+                            new(SourceNct67Xxd.PCH_CHIP_CPU_MAX_TEMP, 0x674, sourceRegister: 0xC28, alternateRegister: 0x400), //  9: PCH_CHIP_CPU_MAX_TEMP
+                            new(SourceNct67Xxd.PCH_CHIP_TEMP, 0x676, sourceRegister: 0xC29, alternateRegister: 0x401),         // 10: PCH_CHIP_TEMP
+                            new(SourceNct67Xxd.PCH_CPU_TEMP, 0x678, sourceRegister: 0xC2A, alternateRegister: 0x402),          // 11: PCH_CPU_TEMP
+                            new(SourceNct67Xxd.PCH_MCH_TEMP, 0x67A, sourceRegister: 0xC2B, alternateRegister: 0x404),          // 12: PCH_MCH_TEMP
+                            new(SourceNct67Xxd.AGENT0_DIMM0, 0x405),                                                           // 13: AGENT0_DIMM0
+                            new(SourceNct67Xxd.AGENT0_DIMM1, 0x406),                                                           // 14: AGENT0_DIMM1
+                            new(SourceNct67Xxd.AGENT1_DIMM0, 0x407),                                                           // 15: AGENT1_DIMM0
+                            new(SourceNct67Xxd.AGENT1_DIMM1, 0x408),                                                           // 16: AGENT1_DIMM1
+                            new(SourceNct67Xxd.SMBUSMASTER0, 0x150, sourceRegister: 0x622),                                    // 17: SMBUSMASTER0
+                            new(SourceNct67Xxd.SMBUSMASTER1, 0x670, sourceRegister: 0xC26),                                    // 18: SMBUSMASTER1
+                            new(SourceNct67Xxd.BYTE_TEMP0, 0x419),                                                             // 19: BYTE_TEMP0
+                            new(SourceNct67Xxd.BYTE_TEMP1, 0x41A),                                                             // 20: BYTE_TEMP1
+                            new(SourceNct67Xxd.PECI_0_CAL, 0x4F4),                                                             // 21: PECI_0_CAL
+                            new(SourceNct67Xxd.PECI_1_CAL, 0x4F5),                                                             // 22: PECI_1_CAL
+                            new(SourceNct67Xxd.VIRTUAL_TEMP, 0),                                                               // 23: VIRTUAL_TEMP
+                            new(SourceNct67Xxd.SPARE_TEMP, 0x07B, sourceRegister: 0x900),                                      // 24: SPARE_TEMP
+                            new(SourceNct67Xxd.SPARE_TEMP2, 0),                                                                // 25: SPARE_TEMP2
+                            new(null, 0x409),                                                                                  // 26: CPU PACKAGE
+                            new(null, 0x4A2),                                                                                  // 27: TEMP14
+                            new(null, 0xC2F),                                                                                  // 28: Tracks the ASUS EC DIMM thermistor on ROG CROSSHAIR X870E APEX
+                        });
+                        break;
+
                     // --- GROUP A: NCT6793D/6795D (Common features, separated from 6796/98 by AUXTIN4/TSENSOR) ---
                     case Chip.NCT6793D:
                     case Chip.NCT6795D:
                     case Chip.NCT6791D: // Assuming 6791/92 use a similar core map but less features than 6795
                     case Chip.NCT6792D:
-                    case Chip.NCT6701D: // Defaulting to this group if map is less feature-rich than 6796/98
                         temperaturesSources.AddRange(new TemperatureSourceData[]
                         {
                             // Note: Linux labels start at index 1 (0 is empty).
@@ -269,7 +302,7 @@ internal class Nct677X : ISuperIO
                             new(SourceNct67Xxd.AUXTIN1, 0x07B, 0x07C, 7, 0x900, 0x493), // Index 4
                             new(SourceNct67Xxd.AUXTIN2, 0x07D, 0x07E, 7, 0xA00, 0x494), // Index 5
                             new(SourceNct67Xxd.AUXTIN3, 0x4A0, 0x49E, 6, 0xB00, 0x495), // Index 6
-                
+
                             // AUXTIN4 (AUXTIN4 is missing or unnamed in 6793/6795 label array)
                             // Keeping AUXTIN4 here with original register mapping for compatibility, but moving down.
                             new(SourceNct67Xxd.AUXTIN4, 0x027, 0, -1, 0x621),
@@ -358,11 +391,11 @@ internal class Nct677X : ISuperIO
                             new(SourceNct67Xxd.AUXTIN4, 0x027, 0, -1, 0x621), // Index 7
 
                             new(SourceNct67Xxd.TSENSOR, 0x4A2, 0x4A1, 7, 0xC00, 0x496),
-            
+
                             // SMBUS Group (Indices 8-9 are consistent)
                             new(SourceNct67Xxd.SMBUSMASTER0, 0x150, 0x151, 7, 0x622),
                             new(SourceNct67Xxd.SMBUSMASTER1, 0x670, 0, -1, 0xC26),
-            
+
                             // PECI / PCH / DIMM Group (Indices 16-25)
                             new(SourceNct67Xxd.PECI_1, 0x672, 0, -1, 0xC27),
                             new(SourceNct67Xxd.PCH_CHIP_CPU_MAX_TEMP, 0x674, 0, -1, 0xC28, 0x400),
@@ -432,6 +465,11 @@ internal class Nct677X : ISuperIO
 
                 _temperaturesSource = temperaturesSources.ToArray();
                 Temperatures = new float?[_temperaturesSource.Length];
+
+                // Read fixed-source registers first; source-selected ones like 0x073 (a fan control input) can differ from the selected sensor's own register.
+                if (chip == Chip.NCT6701D)
+                    _temperatureReadOrder = Enumerable.Range(0, _temperaturesSource.Length).OrderBy(i => _temperaturesSource[i].SourceRegister > 0).ToArray();
+
                 break;
 
             case Chip.NCT610XD:
@@ -544,8 +582,7 @@ internal class Nct677X : ISuperIO
 
                 // initialize
                 const ushort initRegister = 0x180;
-                byte data = ReadByte(initRegister);
-                if ((data & 0x80) == 0)
+                if (_register.TryReadRegister(initRegister, out byte data) && (data & 0x80) == 0)
                 {
                     WriteByte(initRegister, (byte)(data | 0x80));
                 }
@@ -615,8 +652,7 @@ internal class Nct677X : ISuperIO
 
                 // initialize
                 const ushort initRegisterNct6687DR = 0x180;
-                byte dataNct6687DR = ReadByte(initRegisterNct6687DR);
-                if ((dataNct6687DR & 0x80) == 0)
+                if (_register.TryReadRegister(initRegisterNct6687DR, out byte dataNct6687DR) && (dataNct6687DR & 0x80) == 0)
                 {
                     WriteByte(initRegisterNct6687DR, (byte)(dataNct6687DR | 0x80));
                 }
@@ -657,11 +693,20 @@ internal class Nct677X : ISuperIO
         if (index < 0 || index >= Controls.Length)
             throw new ArgumentOutOfRangeException(nameof(index));
 
+        if (Chip is Chip.NCT6687DR && !IsNct6687DrFanControlValid(index))
+            return;
+
         if (!Mutexes.WaitIsaBus(10))
             return;
 
-        if (value.HasValue)
+        try
         {
+            if (!value.HasValue)
+            {
+                RestoreDefaultFanControl(index);
+                return;
+            }
+
             SaveDefaultFanControl(index);
 
             if (Chip is not Chip.NCT6683D and not Chip.NCT6686D and not Chip.NCT6687D and not Chip.NCT6687DR)
@@ -674,29 +719,11 @@ internal class Nct677X : ISuperIO
             }
             else if (Chip is Chip.NCT6687DR)
             {
-                // NCT6687DR (MSI AM5/LGA1851): Direct PWM mode for ALL fans.
-                // Set the manual-mode bit to bypass the SmartFAN curve engine entirely.
-                // CPU/Pump/Chipset/EZ-Connect: bit in 0xA00.  System fans: bit in 0x80F.
-                // Derived from BIOS unk_104C0 table — entry[1] = set manual-mode bit.
-                int bitPos = FAN_CONTROL_MODE_BIT[index];
-                if (bitPos >= 0)
-                {
-                    byte mode = ReadByte(FAN_CONTROL_MODE_REG[index]);
-                    byte bitMask = (byte)(0x01 << bitPos);
-                    mode = (byte)(mode | bitMask);
-                    WriteByte(FAN_CONTROL_MODE_REG[index], mode);
-                }
-
-                // Retry up to 3 times if EC rejects the configuration (INVALID bit)
-                for (int attempt = 0; attempt < 3; attempt++)
-                {
-                    if (!StartFanCfgUpdate(index))
-                        break;
-
-                    Set6687DRControl(index, value.Value);
-                    if (CompleteFanConfigUpdate(index))
-                        break;
-                }
+                // NCT6687DR (MSI AM5/LGA1851): Direct PWM mode for all mapped fans.
+                // Set the manual-mode bit and the PWM command value in one BIOS-style
+                // fan-configuration phase so the EC cannot sample a half-updated state.
+                byte bitMask = (byte)(1 << FAN_CONTROL_MODE_BIT[index]);
+                TryApplyNct6687DrFanControl(index, bitMask, value.Value);
             }
             else
             {
@@ -710,27 +737,27 @@ internal class Nct677X : ISuperIO
                 // bit 5 : SYS Fan 4
                 // bit 6 : SYS Fan 5
                 // bit 7 : SYS Fan 6
-
-                WriteByte(FAN_PWM_REQUEST_REG[index], 0x80);
-                Thread.Sleep(50);
-
                 byte mode = ReadByte(FAN_CONTROL_MODE_REG[index]);
                 byte bitMask = (byte)(0x01 << index);
                 mode = (byte)(mode | bitMask);
+
+                WriteByte(FAN_PWM_REQUEST_REG[index], NCT668X_FAN_CFG_REQUEST);
+                Thread.Sleep(50);
+
                 WriteByte(FAN_CONTROL_MODE_REG[index], mode);
 
                 WriteByte(FAN_PWM_COMMAND_REG[index], value.Value);
 
-                WriteByte(FAN_PWM_REQUEST_REG[index], 0x40);
+                WriteByte(FAN_PWM_REQUEST_REG[index], NCT668X_FAN_CFG_COMPLETE);
                 Thread.Sleep(50);
             }
         }
-        else
+        catch (IOException)
+        { }
+        finally
         {
-            RestoreDefaultFanControl(index);
+            Mutexes.ReleaseIsaBus();
         }
-
-        Mutexes.ReleaseIsaBus();
     }
 
     public void Update()
@@ -741,24 +768,47 @@ internal class Nct677X : ISuperIO
         if (!Mutexes.WaitIsaBus(10))
             return;
 
+        try
+        {
+            UpdateSensors();
+        }
+        finally
+        {
+            Mutexes.ReleaseIsaBus();
+        }
+    }
+
+    private void UpdateSensors()
+    {
         DisableIOSpaceLock();
 
         for (int i = 0; i < Voltages.Length; i++)
         {
+            if (!_register.TryReadRegister(_voltageRegisters[i], out byte high))
+                continue;
+
             if (Chip is not Chip.NCT6683D and not Chip.NCT6686D and not Chip.NCT6687D and not Chip.NCT6687DR)
             {
-                float value = 0.008f * ReadByte(_voltageRegisters[i]);
+                float value = 0.008f * high;
                 bool valid = value > 0;
 
                 // check if battery voltage monitor is enabled
                 if (valid && _voltageRegisters[i] == _voltageVBatRegister)
-                    valid = (ReadByte(_vBatMonitorControlRegister) & 0x01) > 0;
+                {
+                    if (!_register.TryReadRegister(_vBatMonitorControlRegister, out byte batteryControl))
+                        continue;
+
+                    valid = (batteryControl & 0x01) > 0;
+                }
 
                 Voltages[i] = valid ? value : null;
             }
             else
             {
-                float value = 0.001f * ((16 * ReadByte(_voltageRegisters[i])) + (ReadByte((ushort)(_voltageRegisters[i] + 1)) >> 4));
+                if (!_register.TryReadRegister((ushort)(_voltageRegisters[i] + 1), out byte low))
+                    continue;
+
+                float value = 0.001f * ((16 * high) + (low >> 4));
 
                 Voltages[i] = i switch
                 {
@@ -775,8 +825,10 @@ internal class Nct677X : ISuperIO
 
         Log("Updating temperatures.");
         long temperatureSourceMask = 0;
-        for (int i = 0; i < _temperaturesSource.Length; i++)
+        for (int k = 0; k < _temperaturesSource.Length; k++)
         {
+            // NCT6701D reads fixed-source registers before source-selected ones; other chips keep the table order.
+            int i = _temperatureReadOrder?[k] ?? k;
             TemperatureSourceData ts = _temperaturesSource[i];
             int value;
             SourceNct67Xxd source;
@@ -784,20 +836,75 @@ internal class Nct677X : ISuperIO
 
             switch (Chip)
             {
+                case Chip.NCT6701D:
+                    if (ts.Source is not SourceNct67Xxd configuredSource)
+                    {
+                        if (ts.Register == 0)
+                            Temperatures[i] = null;
+                        else if (_register.TryReadRegister(ts.Register, out byte fixedTemperature))
+                            Temperatures[i] = DecodeNct6701Temperature(fixedTemperature);
+
+                        break;
+                    }
+
+                    source = configuredSource;
+                    if (ts.SourceRegister > 0)
+                    {
+                        if (!_register.TryReadRegister(ts.SourceRegister, out byte rawSource))
+                            break;
+
+                        source = (SourceNct67Xxd)rawSource;
+
+                        bool sourceIsMapped = false;
+                        for (int j = 0; j < _temperaturesSource.Length; j++)
+                        {
+                            if (_temperaturesSource[j].Source is SourceNct67Xxd mappedSource && mappedSource == source)
+                            {
+                                sourceIsMapped = true;
+                                break;
+                            }
+                        }
+
+                        if (!sourceIsMapped)
+                            break;
+                    }
+
+                    long sourceMask = 1L << (byte)source;
+                    if ((temperatureSourceMask & sourceMask) > 0 || ts.Register == 0 ||
+                        !_register.TryReadRegister(ts.Register, out byte selectedTemperature))
+                    {
+                        break;
+                    }
+
+                    temperature = DecodeNct6701Temperature(selectedTemperature);
+                    if (!temperature.HasValue)
+                        break;
+
+                    temperatureSourceMask |= sourceMask;
+                    for (int j = 0; j < Temperatures.Length; j++)
+                    {
+                        if (_temperaturesSource[j].Source is SourceNct67Xxd targetSource && targetSource == source)
+                            Temperatures[j] = temperature;
+                    }
+
+                    break;
+
                 case Chip.NCT610XD:
-                    value = (sbyte)ReadByte(ts.Register);
-                    int half = (ReadByte(ts.HalfRegister) >> ts.HalfBit) & 0x1;
-                    temperature = value + (0.5f * half);
-                    Temperatures[i] = temperature;
+                    if (_register.TryReadRegister(ts.Register, out byte integer610) &&
+                        _register.TryReadRegister(ts.HalfRegister, out byte fractional610))
+                    {
+                        Temperatures[i] = (sbyte)integer610 + 0.5f * ((fractional610 >> ts.HalfBit) & 0x1);
+                    }
+
                     break;
 
                 case Chip.NCT6687D:
                 case Chip.NCT6687DR:
                 case Chip.NCT6686D:
                 case Chip.NCT6683D:
-                    value = (sbyte)ReadByte(ts.Register);
-                    half = (ReadByte((ushort)(ts.Register + 1)) >> 7) & 0x1;
-                    Temperatures[i] = value + (0.5f * half);
+                    if (TryReadPair(ts.Register, out byte integer668X, out byte fractional668X))
+                        Temperatures[i] = (sbyte)integer668X + 0.5f * (fractional668X >> 7);
+
                     break;
 
                 case Chip.NCT6796D:
@@ -813,17 +920,26 @@ internal class Nct677X : ISuperIO
                         continue;
                     }
 
-                    value = (sbyte)ReadByte(_temperaturesSource[i].Register) << 1;
+                    if (!_register.TryReadRegister(ts.Register, out byte integer679X))
+                        break;
+
+                    value = (sbyte)integer679X << 1;
                     Log("Temperature register {0} at 0x{1:X3} value (integer): {2}/2", i, ts.Register, value);
                     if (_temperaturesSource[i].HalfBit > 0)
                     {
-                        value |= (ReadByte(_temperaturesSource[i].HalfRegister) >> ts.HalfBit) & 0x1;
+                        if (!_register.TryReadRegister(ts.HalfRegister, out byte fractional679X))
+                            break;
+
+                        value |= (fractional679X >> ts.HalfBit) & 0x1;
                         Log("Temperature register {0} value updated from 0x{1:X3} (fractional): {2}/2", i, ts.HalfRegister, value);
                     }
 
                     if (ts.SourceRegister > 0)
                     {
-                        source = (SourceNct67Xxd)(ReadByte(ts.SourceRegister) & 0x1F);
+                        if (!_register.TryReadRegister(ts.SourceRegister, out byte source679X))
+                            break;
+
+                        source = (SourceNct67Xxd)(source679X & 0x1F);
                         Log("Temperature register {0} source at 0x{1:X3}: {2:G} ({2:D})", i, ts.SourceRegister, source);
                     }
                     else
@@ -864,13 +980,22 @@ internal class Nct677X : ISuperIO
                     break;
 
                 default:
-                    value = (sbyte)ReadByte(ts.Register) << 1;
+                    if (!_register.TryReadRegister(ts.Register, out byte integer))
+                        break;
+
+                    value = (sbyte)integer << 1;
                     if (ts.HalfBit > 0)
                     {
-                        value |= (ReadByte(ts.HalfRegister) >> ts.HalfBit) & 0x1;
+                        if (!_register.TryReadRegister(ts.HalfRegister, out byte fractional))
+                            break;
+
+                        value |= (fractional >> ts.HalfBit) & 0x1;
                     }
 
-                    source = (SourceNct67Xxd)ReadByte(ts.SourceRegister);
+                    if (!_register.TryReadRegister(ts.SourceRegister, out byte rawTemperatureSource))
+                        break;
+
+                    source = (SourceNct67Xxd)rawTemperatureSource;
                     temperatureSourceMask |= 1L << (byte)source;
 
                     temperature = 0.5f * value;
@@ -902,7 +1027,10 @@ internal class Nct677X : ISuperIO
                 continue;
             }
 
-            float? temperature = (sbyte)ReadByte(ts.AlternateRegister.Value);
+            if (!_register.TryReadRegister(ts.AlternateRegister.Value, out byte alternateTemperature))
+                continue;
+
+            float? temperature = (sbyte)alternateTemperature;
             Log("Alternate temperature register for temperature {0}, {1:G} ({1:D}), at 0x{2:X3} final temperature: {3}.", i, ts.Source, ts.AlternateRegister.Value, temperature);
 
             if (temperature is > 125 or <= 0)
@@ -949,15 +1077,14 @@ internal class Nct677X : ISuperIO
             {
                 if (_fanCountRegister != null)
                 {
-                    byte high = ReadByte(_fanCountRegister[i]);
-                    byte low = ReadByte((ushort)(_fanCountRegister[i] + 1));
-
-                    Update13BitFan(i, low, high);
+                    if (TryReadPair(_fanCountRegister[i], out byte high, out byte low))
+                        Update13BitFan(i, low, high);
                 }
                 else
                 {
-                    byte high = ReadByte(_fanRpmRegister[i]);
-                    byte low = ReadByte((ushort)(_fanRpmRegister[i] + 1));
+                    if (!TryReadPair(_fanRpmRegister[i], out byte high, out byte low))
+                        continue;
+
                     int value = (high << 8) | low;
 
                     Fans[i] = value > _minFanRpm ? value : 0;
@@ -965,8 +1092,8 @@ internal class Nct677X : ISuperIO
             }
             else
             {
-                byte high = ReadByte(_fanRpmRegister[i]);
-                byte low = ReadByte((ushort)(_fanRpmRegister[i] + 1));
+                if (!TryReadPair(_fanRpmRegister[i], out byte high, out byte low))
+                    continue;
 
                 //13-bit fan ?
                 if (fcrList.Contains(_fanRpmRegister[i]))
@@ -982,24 +1109,31 @@ internal class Nct677X : ISuperIO
 
         for (int i = 0; i < Controls.Length; i++)
         {
+            if (!_register.TryReadRegister(FAN_PWM_OUT_REG[i], out byte value))
+                continue;
+
             if (Chip is not Chip.NCT6683D and not Chip.NCT6686D and not Chip.NCT6687D and not Chip.NCT6687DR)
             {
-                int value = ReadByte(FAN_PWM_OUT_REG[i]);
                 Controls[i] = value / 2.55f;
             }
             else
             {
-                int value = ReadByte(FAN_PWM_OUT_REG[i]);
                 Controls[i] = (float)Math.Round(value / 2.55f);
             }
         }
+    }
 
-        Mutexes.ReleaseIsaBus();
+    private bool TryReadPair(ushort address, out byte high, out byte low)
+    {
+        low = 0;
+        return _register.TryReadRegister(address, out high) &&
+               _register.TryReadRegister((ushort)(address + 1), out low);
     }
 
     /// <inheritdoc />
     public void Close()
     {
+        _register.Close();
         _lpcPort.Close();
     }
 
@@ -1139,7 +1273,7 @@ internal class Nct677X : ISuperIO
                 for (ushort j = 0; j <= 0xF; j++)
                 {
                     r.Append(" ");
-                    r.Append(ReadByte((ushort)(address | j)).ToString("X2", CultureInfo.InvariantCulture));
+                    r.Append(_register.ReadRegister((ushort)(address | j)).ToString("X2", CultureInfo.InvariantCulture));
                 }
 
                 r.AppendLine();
@@ -1156,7 +1290,7 @@ internal class Nct677X : ISuperIO
                 {
                     ushort address = (ushort)(i << 4 | j);
                     r.Append(" ");
-                    r.Append(ReadByte(address).ToString("X2", CultureInfo.InvariantCulture));
+                    r.Append(_register.ReadRegister(address).ToString("X2", CultureInfo.InvariantCulture));
                 }
 
                 r.AppendLine();
@@ -1172,98 +1306,38 @@ internal class Nct677X : ISuperIO
 
     private byte ReadByte(ushort address)
     {
-        if (Chip is not Chip.NCT6683D and not Chip.NCT6686D and not Chip.NCT6687D and not Chip.NCT6687DR)
-        {
-            byte bank = (byte)(address >> 8);
-            byte register = (byte)(address & 0xFF);
-            _lpcPort.WriteIoPort((ushort)(_port + ADDRESS_REGISTER_OFFSET), BANK_SELECT_REGISTER);
-            _lpcPort.WriteIoPort((ushort)(_port + DATA_REGISTER_OFFSET), bank);
-            _lpcPort.WriteIoPort((ushort)(_port + ADDRESS_REGISTER_OFFSET), register);
-            return _lpcPort.ReadIoPort((ushort)(_port + DATA_REGISTER_OFFSET));
-        }
+        if (!_register.TryReadRegister(address, out byte value))
+            throw new IOException($"Could not read Super I/O register 0x{address:X4}.");
 
-        byte page = (byte)(address >> 8);
-        byte index = (byte)(address & 0xFF);
-
-        //wait for access, access == EC_SPACE_PAGE_SELECT
-        //timeout: after 500ms, abort and force access
-        byte access;
-
-        Stopwatch timeout = Stopwatch.StartNew();
-        while (true)
-        {
-            access = _lpcPort.ReadIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET));
-            if (access == EC_SPACE_PAGE_SELECT || timeout.Elapsed >= TimeSpan.FromMilliseconds(500))
-                break;
-
-            Thread.Sleep(1);
-        }
-
-        if (access != EC_SPACE_PAGE_SELECT)
-        {
-            // Failed to gain access: force register access
-            _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET), EC_SPACE_PAGE_SELECT);
-        }
-
-        _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET), page);
-        _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_INDEX_REGISTER_OFFSET), index);
-        byte result = _lpcPort.ReadIoPort((ushort)(_port + EC_SPACE_DATA_REGISTER_OFFSET));
-
-        //free access for other instances
-        _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET), EC_SPACE_PAGE_SELECT);
-
-        return result;
+        return value;
     }
 
     private void WriteByte(ushort address, byte value)
     {
-        if (Chip is not Chip.NCT6683D and not Chip.NCT6686D and not Chip.NCT6687D and not Chip.NCT6687DR)
-        {
-            byte bank = (byte)(address >> 8);
-            byte register = (byte)(address & 0xFF);
-            _lpcPort.WriteIoPort((ushort)(_port + ADDRESS_REGISTER_OFFSET), BANK_SELECT_REGISTER);
-            _lpcPort.WriteIoPort((ushort)(_port + DATA_REGISTER_OFFSET), bank);
-            _lpcPort.WriteIoPort((ushort)(_port + ADDRESS_REGISTER_OFFSET), register);
-            _lpcPort.WriteIoPort((ushort)(_port + DATA_REGISTER_OFFSET), value);
-        }
-        else
-        {
-            byte page = (byte)(address >> 8);
-            byte index = (byte)(address & 0xFF);
-
-            //wait for access, access == EC_SPACE_PAGE_SELECT
-            //timeout: after 500ms, abort and force access
-            byte access;
-
-            Stopwatch timeout = Stopwatch.StartNew();
-            while (true)
-            {
-                access = _lpcPort.ReadIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET));
-                if (access == EC_SPACE_PAGE_SELECT || timeout.Elapsed >= TimeSpan.FromMilliseconds(500))
-                    break;
-
-                Thread.Sleep(1);
-            }
-
-            if (access != EC_SPACE_PAGE_SELECT)
-            {
-                // Failed to gain access: force register access
-                _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET), EC_SPACE_PAGE_SELECT);
-            }
-
-            _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET), page);
-            _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_INDEX_REGISTER_OFFSET), index);
-            _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_DATA_REGISTER_OFFSET), value);
-
-            //free access for other instances
-            _lpcPort.WriteIoPort((ushort)(_port + EC_SPACE_PAGE_REGISTER_OFFSET), EC_SPACE_PAGE_SELECT);
-        }
+        _register.WriteRegister(address, value);
     }
 
     private bool IsNuvotonVendor()
     {
         return Chip is Chip.NCT6683D or Chip.NCT6686D or Chip.NCT6687D or Chip.NCT6687DR or Chip.NCT6701D ||
-               ((ReadByte(VENDOR_ID_HIGH_REGISTER) << 8) | ReadByte(VENDOR_ID_LOW_REGISTER)) == NUVOTON_VENDOR_ID;
+               (_register.TryReadRegister(VENDOR_ID_HIGH_REGISTER, out byte high) &&
+                _register.TryReadRegister(VENDOR_ID_LOW_REGISTER, out byte low) &&
+                ((high << 8) | low) == NUVOTON_VENDOR_ID);
+    }
+
+    private void UpdateByte(ushort address, byte andMask, byte orMask)
+    {
+        byte value = ReadByte(address);
+        WriteByte(address, (byte)((value & andMask) | orMask));
+    }
+
+    private bool IsNct6687DrFanControlValid(int index)
+    {
+        return index >= 0 &&
+               index < FAN_PWM_COMMAND_REG.Length &&
+               index < FAN_CONTROL_MODE_BIT.Length &&
+               FAN_PWM_COMMAND_REG[index] != 0xFFF &&
+               FAN_CONTROL_MODE_BIT[index] >= 0;
     }
 
     /// <summary>
@@ -1281,6 +1355,8 @@ internal class Nct677X : ISuperIO
 
         // Wait until any existing config phase is done and request flag is clear
         Stopwatch sw = Stopwatch.StartNew();
+        bool ready = false;
+
         while (sw.Elapsed < TimeSpan.FromSeconds(1))
         {
             engineSts = ReadByte(NCT6687DR_REG_FAN_ENGINE_STS);
@@ -1288,14 +1364,21 @@ internal class Nct677X : ISuperIO
             {
                 byte req = ReadByte(FAN_PWM_REQUEST_REG[index]);
                 if ((req & NCT6687DR_FAN_CFG_REQ) == 0)
+                {
+                    ready = true;
                     break;
+                }
             }
 
             Thread.Sleep(1);
         }
 
-        // Send config request
-        WriteByte(FAN_PWM_REQUEST_REG[index], NCT6687DR_FAN_CFG_REQ);
+        if (!ready)
+            return false;
+
+        // Send config request. The BIOS uses read-modify-write on 0A:01,
+        // preserving unrelated status bits while setting CFG_REQ.
+        UpdateByte(FAN_PWM_REQUEST_REG[index], NCT6687DR_FAN_CFG_REQ_UPDATE_MASK, NCT6687DR_FAN_CFG_REQ);
         Thread.Sleep(10); // CC_Engine: fixed 10ms delay after request
 
         // Wait until EC enters config phase and unlocks registers
@@ -1324,8 +1407,9 @@ internal class Nct677X : ISuperIO
         if ((engineSts & NCT6687DR_FAN_CFG_LOCK) != 0 || (engineSts & NCT6687DR_FAN_CFG_PHASE) == 0)
             return false;
 
-        // Signal done — CC_Engine uses 0xC0 (REQ|DONE) to commit atomically
-        WriteByte(FAN_PWM_REQUEST_REG[index], NCT6687DR_FAN_CFG_REQ | NCT6687DR_FAN_CFG_DONE);
+        // Signal done. The BIOS uses read-modify-write on 0A:01,
+        // preserving CFG_REQ and unrelated bits while setting CFG_DONE.
+        UpdateByte(FAN_PWM_REQUEST_REG[index], NCT6687DR_FAN_CFG_DONE_UPDATE_MASK, NCT6687DR_FAN_CFG_DONE);
         Thread.Sleep(10); // CC_Engine: fixed 10ms delay after commit
 
         // Wait until EC checks the new configuration
@@ -1334,22 +1418,30 @@ internal class Nct677X : ISuperIO
         {
             engineSts = ReadByte(NCT6687DR_REG_FAN_ENGINE_STS);
             if ((engineSts & NCT6687DR_FAN_CFG_CHECK_DONE) != 0)
-                break;
+                return (engineSts & NCT6687DR_FAN_CFG_INVALID) == 0;
 
             Thread.Sleep(1);
         }
 
-        // Check if EC rejected the configuration (INVALID bit)
-        engineSts = ReadByte(NCT6687DR_REG_FAN_ENGINE_STS);
-        return (engineSts & NCT6687DR_FAN_CFG_INVALID) == 0;
+        return false;
     }
 
-    /// <summary>
-    /// Write fan control value for NCT6687DR.  All fans use direct PWM command registers.
-    /// </summary>
-    private void Set6687DRControl(int index, byte value)
+    private bool TryApplyNct6687DrFanControl(int index, byte modeBits, byte value)
     {
-        WriteByte(FAN_PWM_COMMAND_REG[index], value);
+        byte bitMask = (byte)(1 << FAN_CONTROL_MODE_BIT[index]);
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (!StartFanCfgUpdate(index))
+                return false;
+
+            UpdateByte(FAN_CONTROL_MODE_REG[index], unchecked((byte)~bitMask), modeBits);
+            WriteByte(FAN_PWM_COMMAND_REG[index], value);
+
+            if (CompleteFanConfigUpdate(index))
+                return true;
+        }
+
+        return false;
     }
 
     private void SaveDefaultFanControl(int index)
@@ -1395,40 +1487,30 @@ internal class Nct677X : ISuperIO
             }
             else if (Chip is Chip.NCT6687DR)
             {
-                // NCT6687DR: Restore original manual-mode bit for all fans.
-                // Clear the bit we set in SetControl to return to SmartFAN curve mode.
-                int bitPos = FAN_CONTROL_MODE_BIT[index];
-                if (bitPos >= 0)
-                {
-                    byte mode = ReadByte(FAN_CONTROL_MODE_REG[index]);
-                    byte bitMask = (byte)(0x01 << bitPos);
-                    mode = (byte)(mode & ~bitMask);
-                    WriteByte(FAN_CONTROL_MODE_REG[index], mode);
-                }
+                // Restore the original manual-mode bit and PWM command value inside
+                // the same fan-configuration phase. Do not blindly clear the bit: BIOS
+                // defaults or firmware may have left a header in manual mode already.
+                byte bitMask = (byte)(1 << FAN_CONTROL_MODE_BIT[index]);
+                byte restoreBit = (byte)(_initialFanControlMode[index] & bitMask);
 
-                for (int attempt = 0; attempt < 3; attempt++)
-                {
-                    if (!StartFanCfgUpdate(index))
-                        break;
-
-                    Set6687DRControl(index, _initialFanPwmCommand[index]);
-                    if (CompleteFanConfigUpdate(index))
-                        break;
-                }
+                if (!TryApplyNct6687DrFanControl(index, restoreBit, _initialFanPwmCommand[index]))
+                    return;
             }
             else
             {
                 // NCT6683D / NCT6686D / NCT6687D (non-DR)
                 byte mode = ReadByte(FAN_CONTROL_MODE_REG[index]);
-                mode = (byte)(mode & ~_initialFanControlMode[index]);
-                WriteByte(FAN_CONTROL_MODE_REG[index], mode);
+                byte fanControlBitMask = (byte)(0x01 << index);
+                byte modeWithFanControlBitCleared = (byte)(mode & ~fanControlBitMask);
+                byte restoredMode = (byte)(modeWithFanControlBitCleared | _initialFanControlMode[index]);
+                WriteByte(FAN_CONTROL_MODE_REG[index], restoredMode);
 
-                WriteByte(FAN_PWM_REQUEST_REG[index], 0x80);
+                WriteByte(FAN_PWM_REQUEST_REG[index], NCT668X_FAN_CFG_REQUEST);
                 Thread.Sleep(50);
 
                 WriteByte(FAN_PWM_COMMAND_REG[index], _initialFanPwmCommand[index]);
 
-                WriteByte(FAN_PWM_REQUEST_REG[index], 0x40);
+                WriteByte(FAN_PWM_REQUEST_REG[index], NCT668X_FAN_CFG_COMPLETE);
                 Thread.Sleep(50);
             }
 
@@ -1449,6 +1531,7 @@ internal class Nct677X : ISuperIO
             not Chip.NCT6797D and
             not Chip.NCT6798D and
             not Chip.NCT6799D and
+            not Chip.NCT6701D and
             not Chip.NCT5585D)
         {
             return;
@@ -1461,6 +1544,13 @@ internal class Nct677X : ISuperIO
         _lpcPort.WinbondNuvotonFintekEnter();
         _lpcPort.NuvotonDisableIOSpaceLock();
         _lpcPort.WinbondNuvotonFintekExit();
+    }
+
+    private static float? DecodeNct6701Temperature(byte rawTemperature)
+    {
+        return rawTemperature is 0x00 or 0xA0 or (>= 0x7E and <= 0x80)
+            ? null
+            : (sbyte)rawTemperature;
     }
 
     [Conditional("DEBUG_LOG"), Conditional("NCT677X_DEBUG_LOG")]
