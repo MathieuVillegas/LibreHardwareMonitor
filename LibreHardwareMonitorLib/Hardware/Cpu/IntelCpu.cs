@@ -8,7 +8,7 @@ using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
-using LibreHardwareMonitor.PawnIo;
+using LibreHardwareMonitor.KernelDriver;
 
 namespace LibreHardwareMonitor.Hardware.Cpu;
 
@@ -34,14 +34,16 @@ internal sealed class IntelCpu : GenericCpu
     private readonly Sensor[] _powerSensors;
     private readonly double _timeStampCounterMultiplier;
 
-    private readonly IntelMsr _pawnModule;
+    private readonly IIntelMsr _intelMsr;
+
+    internal GroupAffinity PackageAffinity => _cpuId[0][0].Affinity;
 
     public IntelCpu(int processorIndex, CpuId[][] cpuId, ISettings settings) : base(processorIndex, cpuId, settings)
     {
         if (Software.OperatingSystem.IsUnix)
             return;
 
-        _pawnModule = new IntelMsr();
+        _intelMsr = HardwareDriver.Instance.CreateIntelMsr();
 
         uint eax;
 
@@ -232,6 +234,7 @@ internal sealed class IntelCpu : GenericCpu
                             tjMax = GetTjMaxFromMsr();
                             break;
 
+                        case 0xB5: // Intel Core Ultra 5/7 200 Series ArrowLake-U
                         case 0xC5: // Intel Core Ultra 9 200 Series ArrowLake
                         case 0xC6: // Intel Core Ultra 7 200 Series ArrowLake
                             _microArchitecture = MicroArchitecture.ArrowLake;
@@ -242,12 +245,19 @@ internal sealed class IntelCpu : GenericCpu
                             _microArchitecture = MicroArchitecture.LunarLake;
                             tjMax = GetTjMaxFromMsr();
                             break;
-                        case 0x8F: // Intel Xeon W5-3435X // SapphireRapids 
+
+                        case 0x8F: // Intel Xeon W5-3435X // SapphireRapids
                             _microArchitecture = MicroArchitecture.SapphireRapids;
                             tjMax = GetTjMaxFromMsr();
                             break;
-                        case 0x96: // Intel Celeron ElkhartLake 
+
+                        case 0x96: // Intel Celeron ElkhartLake
                             _microArchitecture = MicroArchitecture.ElkhartLake;
+                            tjMax = GetTjMaxFromMsr();
+                            break;
+
+                        case 0xCC: // Intel Panther Lake.
+                            _microArchitecture = MicroArchitecture.PantherLake;
                             tjMax = GetTjMaxFromMsr();
                             break;
 
@@ -291,7 +301,7 @@ internal sealed class IntelCpu : GenericCpu
             case MicroArchitecture.Atom:
             case MicroArchitecture.Core:
             case MicroArchitecture.NetBurst:
-                if (_pawnModule.ReadMsr(IA32_PERF_STATUS, out uint _, out uint edx))
+                if (_intelMsr.ReadMsr(IA32_PERF_STATUS, out uint _, out uint edx, PackageAffinity))
                     _timeStampCounterMultiplier = ((edx >> 8) & 0x1f) + (0.5 * ((edx >> 14) & 1));
 
                 break;
@@ -311,6 +321,7 @@ internal sealed class IntelCpu : GenericCpu
             case MicroArchitecture.LunarLake:
             case MicroArchitecture.Nehalem:
             case MicroArchitecture.MeteorLake:
+            case MicroArchitecture.PantherLake:
             case MicroArchitecture.RaptorLake:
             case MicroArchitecture.RocketLake:
             case MicroArchitecture.SandyBridge:
@@ -320,7 +331,7 @@ internal sealed class IntelCpu : GenericCpu
             case MicroArchitecture.SapphireRapids:
             case MicroArchitecture.ElkhartLake:
             case MicroArchitecture.Tremont:
-                if (_pawnModule.ReadMsr(MSR_PLATFORM_INFO, out eax, out uint _))
+                if (_intelMsr.ReadMsr(MSR_PLATFORM_INFO, out eax, out uint _, PackageAffinity))
                     _timeStampCounterMultiplier = (eax >> 8) & 0xff;
 
                 break;
@@ -455,6 +466,7 @@ internal sealed class IntelCpu : GenericCpu
             MicroArchitecture.KabyLake or
             MicroArchitecture.LunarLake or
             MicroArchitecture.MeteorLake or
+            MicroArchitecture.PantherLake or
             MicroArchitecture.RaptorLake or
             MicroArchitecture.RocketLake or
             MicroArchitecture.SandyBridge or
@@ -469,7 +481,7 @@ internal sealed class IntelCpu : GenericCpu
             _lastEnergyTime = new DateTime[_energyStatusMsrs.Length];
             _lastEnergyConsumed = new uint[_energyStatusMsrs.Length];
 
-            if (_pawnModule.ReadMsr(MSR_RAPL_POWER_UNIT, out eax, out uint _))
+            if (_intelMsr.ReadMsr(MSR_RAPL_POWER_UNIT, out eax, out uint _, PackageAffinity))
             {
                 EnergyUnitsMultiplier = _microArchitecture switch
                 {
@@ -484,7 +496,7 @@ internal sealed class IntelCpu : GenericCpu
 
                 for (int i = 0; i < _energyStatusMsrs.Length; i++)
                 {
-                    if (!_pawnModule.ReadMsr(_energyStatusMsrs[i], out eax, out uint _))
+                    if (!_intelMsr.ReadMsr(_energyStatusMsrs[i], out eax, out uint _, PackageAffinity))
                         continue;
 
                     // Don't show the "GPU Graphics" sensor on windows, it will show up under the GPU instead.
@@ -504,7 +516,7 @@ internal sealed class IntelCpu : GenericCpu
             }
         }
 
-        if (_pawnModule.ReadMsr(IA32_PERF_STATUS, out eax, out uint _) && ((eax >> 32) & 0xFFFF) > 0)
+        if (_intelMsr.ReadMsr(IA32_PERF_STATUS, out eax, out uint _, PackageAffinity) && ((eax >> 32) & 0xFFFF) > 0)
         {
             _coreVoltage = new Sensor("CPU Core", 0, SensorType.Voltage, this, settings);
             ActivateSensor(_coreVoltage);
@@ -536,7 +548,7 @@ internal sealed class IntelCpu : GenericCpu
         float[] result = new float[_coreCount];
         for (int i = 0; i < _coreCount; i++)
         {
-            if (_pawnModule.ReadMsr(IA32_TEMPERATURE_TARGET, out uint eax, out uint _, _cpuId[i][0].Affinity))
+            if (_intelMsr.ReadMsr(IA32_TEMPERATURE_TARGET, out uint eax, out uint _, _cpuId[i][0].Affinity))
                 result[i] = (eax >> 16) & 0xFF;
             else
                 result[i] = 100;
@@ -561,7 +573,7 @@ internal sealed class IntelCpu : GenericCpu
     public override void Close()
     {
         base.Close();
-        _pawnModule.Close();
+        _intelMsr.Close();
     }
 
     public override void Update()
@@ -570,12 +582,13 @@ internal sealed class IntelCpu : GenericCpu
 
         float coreMax = float.MinValue;
         float coreAvg = 0;
+        int validCoreCount = 0;
         uint eax;
 
         for (int i = 0; i < _coreTemperatures?.Length; i++)
         {
             // if reading is valid
-            if (_pawnModule.ReadMsr(IA32_THERM_STATUS_MSR, out eax, out _, _cpuId[i][0].Affinity) && (eax & 0x80000000) != 0)
+            if (_intelMsr.ReadMsr(IA32_THERM_STATUS_MSR, out eax, out _, _cpuId[i][0].Affinity) && (eax & 0x80000000) != 0)
             {
                 // get the dist from tjMax from bits 22:16
                 float deltaT = (eax & 0x007F0000) >> 16;
@@ -588,6 +601,7 @@ internal sealed class IntelCpu : GenericCpu
                     coreMax = (float)_coreTemperatures[i].Value;
 
                 _distToTjMaxTemperatures[i].Value = deltaT;
+                validCoreCount++;
             }
             else
             {
@@ -600,14 +614,14 @@ internal sealed class IntelCpu : GenericCpu
         if (_coreMax != null && coreMax != float.MinValue)
         {
             _coreMax.Value = coreMax;
-            coreAvg /= _coreTemperatures.Length;
+            coreAvg /= validCoreCount;
             _coreAvg.Value = coreAvg;
         }
 
         if (_packageTemperature != null)
         {
             // if reading is valid
-            if (_pawnModule.ReadMsr(IA32_PACKAGE_THERM_STATUS, out eax, out _, _cpuId[0][0].Affinity) && (eax & 0x80000000) != 0)
+            if (_intelMsr.ReadMsr(IA32_PACKAGE_THERM_STATUS, out eax, out _, PackageAffinity) && (eax & 0x80000000) != 0)
             {
                 // get the dist from tjMax from bits 22:16
                 float deltaT = (eax & 0x007F0000) >> 16;
@@ -627,7 +641,7 @@ internal sealed class IntelCpu : GenericCpu
             for (int i = 0; i < _coreClocks.Length; i++)
             {
                 System.Threading.Thread.Sleep(1);
-                if (_pawnModule.ReadMsr(IA32_PERF_STATUS, out eax, out _, _cpuId[i][0].Affinity))
+                if (_intelMsr.ReadMsr(IA32_PERF_STATUS, out eax, out _, _cpuId[i][0].Affinity))
                 {
                     newBusClock = TimeStampCounterFrequency / _timeStampCounterMultiplier;
                     switch (_microArchitecture)
@@ -650,6 +664,7 @@ internal sealed class IntelCpu : GenericCpu
                         case MicroArchitecture.KabyLake:
                         case MicroArchitecture.LunarLake:
                         case MicroArchitecture.MeteorLake:
+                        case MicroArchitecture.PantherLake:
                         case MicroArchitecture.RaptorLake:
                         case MicroArchitecture.RocketLake:
                         case MicroArchitecture.SandyBridge:
@@ -687,7 +702,7 @@ internal sealed class IntelCpu : GenericCpu
                 if (sensor == null)
                     continue;
 
-                if (!_pawnModule.ReadMsr(_energyStatusMsrs[sensor.Index], out eax, out _))
+                if (!_intelMsr.ReadMsr(_energyStatusMsrs[sensor.Index], out eax, out _, PackageAffinity))
                     continue;
 
                 DateTime time = DateTime.UtcNow;
@@ -702,17 +717,40 @@ internal sealed class IntelCpu : GenericCpu
             }
         }
 
-        if (_coreVoltage != null && _pawnModule.ReadMsr(IA32_PERF_STATUS, out _, out uint edx))
+        if (_coreVoltage != null && _intelMsr.ReadMsr(IA32_PERF_STATUS, out eax, out uint edx, PackageAffinity))
         {
-            _coreVoltage.Value = ((edx >> 32) & 0xFFFF) / (float)(1 << 13);
+            uint vidBits = edx & 0xFFFF;
+            if (vidBits == 0)
+                vidBits = edx & 0xFFFF;
+
+            if (vidBits > 0)
+            {
+                _coreVoltage.Value = vidBits / 8192.0f;
+            }
+            else
+            {
+                _coreVoltage.Value = 0;
+            }
         }
 
         for (int i = 0; i < _coreVIDs?.Length; i++)
         {
-            if (_pawnModule.ReadMsr(IA32_PERF_STATUS, out _, out edx, _cpuId[i][0].Affinity) && ((edx >> 32) & 0xFFFF) > 0)
+
+            if (_intelMsr.ReadMsr(IA32_PERF_STATUS, out eax, out edx, _cpuId[i][0].Affinity))
             {
-                _coreVIDs[i].Value = ((edx >> 32) & 0xFFFF) / (float)(1 << 13);
-                ActivateSensor(_coreVIDs[i]);
+                uint vidBitsLoop = edx & 0xFFFF;
+                if (vidBitsLoop == 0)
+                    vidBitsLoop = eax & 0xFFFF;
+
+                if (vidBitsLoop > 0)
+                {
+                    _coreVIDs[i].Value = vidBitsLoop / 8192.0f;
+                    ActivateSensor(_coreVIDs[i]);
+                }
+                else
+                {
+                    DeactivateSensor(_coreVIDs[i]);
+                }
             }
             else
             {
@@ -743,6 +781,7 @@ internal sealed class IntelCpu : GenericCpu
         Nehalem,
         NetBurst,
         MeteorLake,
+        PantherLake,
         RocketLake,
         SandyBridge,
         Silvermont,
