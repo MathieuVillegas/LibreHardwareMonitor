@@ -170,6 +170,7 @@ public float GetCoreLoad(int core)
         return _coreLoads[core];
     }
 
+    /// <param name="thread">Position of the thread within this processor, in core order.</param>
     public double GetThreadLoad(int thread)
     {
         return _threadLoads[thread];
@@ -192,47 +193,32 @@ public float GetCoreLoad(int core)
 
         double total = 0;
         int count = 0;
-        for (int i = 0; i < _threadLoads.Length && i < _idleTimes.Length && i < newIdleTimes.Length; i++)
+        int thread = 0;
+        for (int i = 0; i < _cpuid.Length; i++)
         {
-            double idle = (newIdleTimes[i] - _idleTimes[i]) / (double)(newTotalTimes[i] - _totalTimes[i]);
-            idle = idle < 0.0 ? 0.0 : idle;
-            idle = idle > 1.0 ? 1.0 : idle;
+            double coreIdle = 0;
+            int coreCount = 0;
+            for (int j = 0; j < _cpuid[i].Length; j++, thread++)
+            {
+                // The times are indexed by OS thread number, the loads by position within this processor.
+                int index = _cpuid[i][j].Thread;
+                if (index >= newIdleTimes.Length || index >= newTotalTimes.Length || index >= _idleTimes.Length || index >= _totalTimes.Length)
+                    continue;
 
-            double load = 100.0 * (1.0 - Math.Min(idle, 1.0));
-            _threadLoads[i] = Math.Round(load, 2);
-            total += idle;
-            count++;
+                double idle = (newIdleTimes[index] - _idleTimes[index]) / (double)(newTotalTimes[index] - _totalTimes[index]);
+                idle = Math.Max(0.0, Math.Min(idle, 1.0));
+
+                _threadLoads[thread] = Math.Round(100.0 * (1.0 - idle), 2);
+                coreIdle += idle;
+                coreCount++;
+            }
+
+            if (coreCount > 0)
+                _coreLoads[i] = (float)(100.0 * (1.0 - (coreIdle / coreCount)));
+
+            total += coreIdle;
+            count += coreCount;
         }
-
-            //////////////////////////////
-            for (int i = 0; i < _cpuid.Length; i++)
-            {
-                float value = 0;
-                for (int j = 0; j < _cpuid[i].Length; j++)
-                {
-                    long index = _cpuid[i][j].Thread;
-                    if (index < newIdleTimes.Length && index < _totalTimes.Length)
-                    {
-                        float idle = (newIdleTimes[index] - _idleTimes[index]) / (float)(newTotalTimes[index] - _totalTimes[index]);
-                        value += idle;
-                        total += idle;
-                        count++;
-                    }
-                }
-
-                value = 1.0f - value / _cpuid[i].Length;
-                value = value < 0 ? 0 : value;
-                _coreLoads[i] = value * 100;
-            }
-            /////////////////////////
-
-            for (int i = 0; i < _threadLoads.Length && i < _idleTimes.Length && i < newIdleTimes.Length; i++)
-            {
-                float idle = (newIdleTimes[i] - _idleTimes[i]) / (float)(newTotalTimes[i] - _totalTimes[i]);
-                _threadLoads[i] = 100f * (1.0f - Math.Min(idle, 1.0f));
-                total += idle;
-                count++;
-            }
 
         if (count > 0)
         {

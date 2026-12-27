@@ -78,13 +78,14 @@ public class GenericCpu : Hardware
 
             if (_threadCount != _coreCount)
             {
+                // Indexed by position within this processor, like CpuLoad: OS thread numbers span all the processors.
                 _threadLoads = new Sensor[_threadCount];
+                int thread = 0;
                 for (int coreIdx = 0; coreIdx < cpuId.Length; coreIdx++)
                 {
-                    for (int threadIdx = 0; threadIdx < cpuId[coreIdx].Length; threadIdx++)
+                    for (int threadIdx = 0; threadIdx < cpuId[coreIdx].Length; threadIdx++, thread++)
                     {
-                        int thread = cpuId[coreIdx][threadIdx].Thread;
-                        if (thread < _threadLoads.Length && cpuId[coreIdx].Length > 1)
+                        if (cpuId[coreIdx].Length > 1)
                         {
                             // Some cores may have 2 threads while others have only one (e.g. P-cores vs E-cores on Intel 12th gen).
                             string sensorName = CoreString(coreIdx) + (cpuId[coreIdx].Length > 1 ? $" Thread #{threadIdx + 1}" : string.Empty);
