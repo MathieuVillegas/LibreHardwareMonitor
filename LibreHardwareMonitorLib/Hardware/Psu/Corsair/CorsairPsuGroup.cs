@@ -4,7 +4,9 @@
 // All Rights Reserved.
 // Implemented after the Linuix kernel driver corsair_psu by Wilken Gottwalt and contributers
 
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using HidSharp;
@@ -48,9 +50,18 @@ public class CorsairPsuGroup : IGroup
         {
             if (_productIds.Contains(dev.ProductID))
             {
-                var device = new CorsairPsu(dev, settings, _hardware.Count);
-                _hardware.Add(device);
-                _report.AppendLine($"Device name: {device.Name}");
+                try
+                {
+                    var device = new CorsairPsu(dev, settings, _hardware.Count);
+                    _hardware.Add(device);
+                    _report.AppendLine($"Device name: {device.Name}");
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or TimeoutException)
+                {
+                    // On Linux, only root can open the device by default
+                    _report.AppendLine($"Could not open device {dev.ProductID:X4}: {e.Message}");
+                }
+
                 _report.AppendLine();
             }
         }

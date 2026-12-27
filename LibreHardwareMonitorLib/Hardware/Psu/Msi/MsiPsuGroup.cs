@@ -3,7 +3,9 @@
 // Copyright (C) LibreHardwareMonitor and Contributors.
 // All Rights Reserved.
 
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using HidSharp;
@@ -32,9 +34,18 @@ public class MsiPsuGroup : IGroup
         {
             if (_productIds.Contains(dev.ProductID))
             {
-                var device = new MsiPsu(dev, settings, _hardware.Count);
-                _hardware.Add(device);
-                _report.AppendLine($"Device name: {device.Name}");
+                try
+                {
+                    var device = new MsiPsu(dev, settings, _hardware.Count);
+                    _hardware.Add(device);
+                    _report.AppendLine($"Device name: {device.Name}");
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or TimeoutException)
+                {
+                    // On Linux, only root can open the device by default
+                    _report.AppendLine($"Could not open device {dev.ProductID:X4}: {e.Message}");
+                }
+
                 _report.AppendLine();
             }
         }
