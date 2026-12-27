@@ -16,6 +16,7 @@ namespace LibreHardwareMonitor.Hardware.Cpu;
 public class GenericCpu : Hardware
 {
     protected readonly int _coreCount;
+    protected readonly string[] _coreNames;
     protected readonly CpuId[][] _cpuId;
     protected readonly uint _family;
     protected readonly uint _model;
@@ -48,6 +49,7 @@ public class GenericCpu : Hardware
         Index = processorIndex;
         _coreCount = cpuId.Length;
         _threadCount = cpuId.Sum(x => x.Length);
+        _coreNames = CreateCoreNames(cpuId);
 
         // Check if processor has MSRs.
         HasModelSpecificRegisters = cpuId[0][0].Data.GetLength(0) > 1 && (cpuId[0][0].Data[1, 3] & 0x20) != 0;
@@ -64,7 +66,7 @@ public class GenericCpu : Hardware
         /////////////////////////restore coreload
         _coreLoads = new Sensor[_coreCount];
         for (int i = 0; i < _coreLoads.Length; i++)
-            _coreLoads[i] = new Sensor(CoreString(i), i + 1, SensorType.Load, this, settings);
+            _coreLoads[i] = new Sensor(_coreNames[i], i + 1, SensorType.Load, this, settings);
         //////////////////////////////////////////////
 
         _cpuLoad = new CpuLoad(cpuId);
@@ -88,7 +90,7 @@ public class GenericCpu : Hardware
                         if (cpuId[coreIdx].Length > 1)
                         {
                             // Some cores may have 2 threads while others have only one (e.g. P-cores vs E-cores on Intel 12th gen).
-                            string sensorName = CoreString(coreIdx) + (cpuId[coreIdx].Length > 1 ? $" Thread #{threadIdx + 1}" : string.Empty);
+                            string sensorName = $"{_coreNames[coreIdx]} Thread #{threadIdx + 1}";
                             _threadLoads[thread] = new CpuThreadSensor(sensorName, threadIdx, SensorType.Load, _coreLoads[coreIdx], this, settings);
 
                             ActivateSensor(_threadLoads[thread]);
@@ -147,6 +149,28 @@ public class GenericCpu : Hardware
             return "CPU Core";
 
         return "CPU Core #" + (i + 1);
+    }
+
+    /// <summary>
+    /// Names the cores, numbering the performance and the efficient ones separately on hybrid processors.
+    /// </summary>
+    private string[] CreateCoreNames(CpuId[][] cpuId)
+    {
+        string[] names = new string[cpuId.Length];
+        int pCoreIndex = 1;
+        int eCoreIndex = 1;
+
+        for (int i = 0; i < names.Length; i++)
+        {
+            names[i] = cpuId[i][0].CoreType switch
+            {
+                CoreType.Performance => $"P-Core #{pCoreIndex++}",
+                CoreType.Efficient => $"E-Core #{eCoreIndex++}",
+                _ => CoreString(i)
+            };
+        }
+
+        return names;
     }
 
     private static Identifier CreateIdentifier(Vendor vendor, int processorIndex)
@@ -284,44 +308,21 @@ public class GenericCpu : Hardware
         {
             _cpuLoad.Update();
 
+            // Cores with a single thread have no thread sensor, but count in the max.
             float maxLoad = 0;
-            if (_threadLoads != null)
+            for (int i = 0; i < _threadCount; i++)
             {
-                for (int i = 0; i < _threadLoads.Length; i++)
-                {
-                    if (_threadLoads[i] != null)
-                    {
-                        _threadLoads[i].Value = (float)_cpuLoad.GetThreadLoad(i);
-                        maxLoad = Math.Max(maxLoad, _threadLoads[i].Value ?? 0);
-                    }
-                }
+                float load = (float)_cpuLoad.GetThreadLoad(i);
+                maxLoad = Math.Max(maxLoad, load);
+                if (_threadLoads?[i] != null)
+                    _threadLoads[i].Value = load;
             }
+
+            for (int i = 0; i < _coreLoads.Length; i++)
+                _coreLoads[i].Value = _cpuLoad.GetCoreLoad(i);
 
             if (_totalLoad != null)
                 _totalLoad.Value = (float)_cpuLoad.GetTotalLoad();
-            if (_cpuLoad.IsAvailable)
-            {
-                _cpuLoad.Update();
-
-                ////////////////////////////
-                for (int i = 0; i < _coreLoads.Length; i++)
-                    _coreLoads[i].Value = _cpuLoad.GetCoreLoad(i);
-                ///////////////////////
-                
-                if (_threadLoads != null)
-                {
-                    for (int i = 0; i < _threadLoads.Length; i++)
-                    {
-                        if (_threadLoads[i] != null)
-                        {
-                            _threadLoads[i].Value = (float) _cpuLoad.GetThreadLoad(i);
-                        }
-                    }
-                }
-
-                if (_totalLoad != null)
-                    _totalLoad.Value = (float) _cpuLoad.GetTotalLoad();
-            }
 
             if (_maxLoad != null)
                 _maxLoad.Value = maxLoad;

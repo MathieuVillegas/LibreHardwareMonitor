@@ -23,8 +23,6 @@ internal sealed class IntelCpu : GenericCpu
     private readonly Sensor _coreVoltage;
     private readonly Sensor[] _distToTjMaxTemperatures;
 
-    private readonly string[] _coreNames;
-
     private readonly uint[] _energyStatusMsrs = { MSR_PKG_ENERGY_STATUS, MSR_PP0_ENERGY_STATUS, MSR_PP1_ENERGY_STATUS, MSR_DRAM_ENERGY_STATUS, MSR_PLATFORM_ENERGY_STATUS };
     private readonly uint[] _lastEnergyConsumed;
     private readonly DateTime[] _lastEnergyTime;
@@ -335,30 +333,6 @@ internal sealed class IntelCpu : GenericCpu
             default:
                 _timeStampCounterMultiplier = 0;
                 break;
-        }
-
-        // Initialize core names
-        _coreNames = new string[_coreCount];
-        int pCoreIndex = 1;
-        int eCoreIndex = 1;
-
-        for (int i = 0; i < _coreCount; i++)
-        {
-            if (_cpuId.Length > i && _cpuId[i].Length > 0)
-            {
-                CoreType coreType = _cpuId[i][0].CoreType;
-
-                _coreNames[i] = coreType switch
-                {
-                    CoreType.Performance => $"P-Core #{pCoreIndex++}",
-                    CoreType.Efficient => $"E-Core #{eCoreIndex++}",
-                    _ => CoreString(i)
-                };
-            }
-            else
-            {
-                _coreNames[i] = CoreString(i);
-            }
         }
 
         int coreSensorId = 0;
