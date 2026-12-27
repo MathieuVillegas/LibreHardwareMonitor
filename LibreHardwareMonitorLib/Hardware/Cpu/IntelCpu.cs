@@ -40,9 +40,6 @@ internal sealed class IntelCpu : GenericCpu
 
     public IntelCpu(int processorIndex, CpuId[][] cpuId, ISettings settings) : base(processorIndex, cpuId, settings)
     {
-        if (Software.OperatingSystem.IsUnix)
-            return;
-
         _intelMsr = HardwareDriver.Instance.CreateIntelMsr();
 
         uint eax;
