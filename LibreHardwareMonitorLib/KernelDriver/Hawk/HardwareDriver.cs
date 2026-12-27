@@ -20,7 +20,7 @@ internal sealed class HardwareDriver : IHardwareDriver
 
     public HardwareDriver()
     {
-        if (!PlatformOperatingSystem.IsLinux())
+        if (!PlatformOperatingSystem.IsLinux() || !KernelDriver.HardwareDriver.InstallLinuxModule)
         {
             return;
         }

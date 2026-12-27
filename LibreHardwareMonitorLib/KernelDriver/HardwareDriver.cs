@@ -12,6 +12,12 @@ public static class HardwareDriver
     private static HardwareDriverKind _kind;
 
     /// <summary>
+    /// Gets or sets whether HAWK may install its optional DKMS module on Linux when it is created with root privileges.
+    /// Set it before opening a computer. When <see langword="false" />, an already installed module is still used.
+    /// </summary>
+    public static bool InstallLinuxModule { get; set; } = true;
+
+    /// <summary>
     /// Gets or sets the driver selected for computer sessions.
     /// </summary>
     /// <exception cref="InvalidOperationException">The selection changes during an open computer session.</exception>
